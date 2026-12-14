@@ -5459,11 +5459,23 @@ impl GraphicalConnectionEstablisher for LateGraphicalConnectionEstablisher {
     /// The connection opens on the display the process environment names, as
     /// the startup path's does. `display` does not pick one: winit reads
     /// WAYLAND_DISPLAY and DISPLAY, and the environment cannot be changed
-    /// safely once threads are running.
-    fn open(
-        &mut self,
-        _display: Option<&str>,
-    ) -> Result<Option<OpenedGraphicalConnection>, String> {
+    /// safely once threads are running. A request that names another display
+    /// is refused before anything is opened: a process has one winit event
+    /// loop, so opening the environment's display for it would answer the
+    /// wrong request and leave no connection for the right one.
+    fn open(&mut self, display: Option<&str>) -> Result<Option<OpenedGraphicalConnection>, String> {
+        // The real environment, not Lisp's `process-environment`: it is what
+        // winit opens, and a compositor hosted in this process publishes its
+        // display there.
+        let environment = neomacs_display_runtime::display_identity::LinuxDisplayEnv::capture();
+        if let Some(display) = display
+            && let Some(named) = environment.display_name()
+            && display != named
+        {
+            return Err(format!(
+                "Display {display} can’t be opened: the daemon environment names {named}"
+            ));
+        }
         // Ask the startup question again before building the event loop:
         // winit allows one per process, so a probe of a compositor that has
         // not started yet would cost the daemon every later attempt.
@@ -6621,10 +6633,15 @@ pub unsafe fn run(mode: RuntimeMode) {
 
     let interactivity =
         Interactivity::from_noninteractive(startup.noninteractive || startup.daemon.is_some());
-    // Daemons still bootstrap an initial TTY frame. When a client starts one
-    // from a graphical session, retain native hosting on the OS main thread;
-    // the existing startup lifecycle waits without creating a window until
-    // Lisp receives the first graphical frame request.
+    // Daemons still bootstrap an initial TTY frame. A daemon that can only
+    // host graphics from startup (an inherited WAYLAND_SOCKET, which cannot be
+    // deferred, or a platform without late connections) retains native
+    // hosting on the OS main thread; the existing startup lifecycle waits
+    // without creating a window until Lisp receives the first graphical frame
+    // request. A Linux daemon otherwise opens no display until a frame asks
+    // for one, as GNU daemons do: a process has one winit event loop, and a
+    // connection opened here would refuse every later display, including one
+    // a compositor hosted in this process publishes after startup.
     let gui_connection = if startup.frontend == FrontendKind::Gui {
         let system_name = graphical_system_name();
         Some(
@@ -6647,6 +6664,7 @@ pub unsafe fn run(mode: RuntimeMode) {
         )
     } else if startup.daemon.is_some()
         && !startup.noninteractive
+        && !neomacs_display_runtime::display_identity::daemon_may_open_gui_host_later()
         && neomacs_display_runtime::display_identity::should_open_daemon_gui_host()
     {
         let system_name = graphical_system_name();
@@ -6888,11 +6906,11 @@ pub unsafe fn run(mode: RuntimeMode) {
         )
     };
 
-    // A daemon starts unhosted and, when the display is hosted in this same
-    // process, starts before the compositor exists. Give it the establisher so
-    // the first graphical frame can open the connection that was missing at
-    // startup. `should_open_daemon_gui_host` already covers the case where a
-    // display was inherited; this covers the one where it appears later.
+    // A Linux daemon starts unhosted, and when the display is hosted in this
+    // same process, starts before the compositor exists. Give it the
+    // establisher so the first graphical frame opens the connection, whether
+    // the display was inherited or appeared after startup. Only an inherited
+    // WAYLAND_SOCKET was opened at startup.
     if startup.daemon.is_some()
         && neomacs_display_runtime::display_identity::daemon_may_open_gui_host_later()
         && let Some(input) = late_gui_input

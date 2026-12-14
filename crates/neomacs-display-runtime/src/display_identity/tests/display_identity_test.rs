@@ -143,6 +143,26 @@ fn explicit_wayland_display_forces_wayland_without_x11_fallback() {
 }
 
 #[test]
+fn environment_display_name_prefers_wayland_then_x11() {
+    let both = LinuxDisplayEnv {
+        wayland_display: Some("wayland-0".to_owned()),
+        wayland_socket: None,
+        x11_display: Some(":0".to_owned()),
+    };
+    assert_eq!(both.display_name(), Some("wayland-0"));
+    let x11_only = LinuxDisplayEnv {
+        x11_display: Some(":0".to_owned()),
+        ..LinuxDisplayEnv::default()
+    };
+    assert_eq!(x11_only.display_name(), Some(":0"));
+    let socket_only = LinuxDisplayEnv {
+        wayland_socket: Some("3".to_owned()),
+        ..LinuxDisplayEnv::default()
+    };
+    assert_eq!(socket_only.display_name(), None);
+}
+
+#[test]
 fn auto_mode_prefers_wayland_when_both_displays_are_healthy() {
     let env = LinuxDisplayEnv {
         wayland_display: Some("wayland-0".to_owned()),

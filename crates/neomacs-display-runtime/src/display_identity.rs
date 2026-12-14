@@ -63,6 +63,16 @@ impl LinuxDisplayEnv {
     pub fn has_x11(&self) -> bool {
         self.x11_display.is_some()
     }
+
+    /// The name of the display a connection opened from this environment
+    /// takes: WAYLAND_DISPLAY first, then DISPLAY. That is the order the
+    /// native backend tries them in, and the order `lisp/term/neo-win.el`
+    /// names a daemon's display in.
+    pub fn display_name(&self) -> Option<&str> {
+        self.wayland_display
+            .as_deref()
+            .or(self.x11_display.as_deref())
+    }
 }
 
 /// Startup backend selection plan derived purely from CLI `-d` and environment.
