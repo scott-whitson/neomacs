@@ -2384,6 +2384,17 @@ impl Context {
         heap: *mut neovm_value::tagged::gc::TaggedHeap,
         arm_all: bool,
     ) {
+        // A major decides killed buffers too. Without this arm only an
+        // explicit `garbage-collect` ever freed them, and every buffer a
+        // long-running session killed stayed a root with all its values.
+        if arm_all {
+            let ephemerons = self.edit.buffers.arm_killed_buffers_for_gc();
+            if !ephemerons.is_empty() {
+                // SAFETY: HEAP is this Context's tagged heap root and the
+                // caller holds the exclusive GC-driver extent.
+                unsafe { (*heap).arm_killed_buffer_ephemerons(ephemerons) };
+            }
+        }
         let (ephemerons, taken) = self.processes.take_retired_processes_for_gc(arm_all);
         if taken.is_empty() {
             return;
@@ -2411,7 +2422,16 @@ impl Context {
         &mut self,
         heap: *mut neovm_value::tagged::gc::TaggedHeap,
     ) {
+        // Settle the killed-buffer arm first: a completed cycle left the ids
+        // it freed, an abandoned one left none and is only disarmed.
+        // SAFETY: same exclusive extent as the begin helper.
+        let reclaimed_buffers = unsafe { (*heap).take_reclaimed_buffer_ids() };
+        self.edit.buffers.settle_armed_killed_buffers(&reclaimed_buffers);
         let Some(taken) = self.automatic_retired_processes.take() else {
+            // Disarm a killed-buffer map an abandoned cycle left behind; no
+            // retired process was armed, so nothing else is cleared.
+            // SAFETY: same exclusive extent as above.
+            unsafe { (*heap).abandon_explicit_ephemerons() };
             return;
         };
         // SAFETY: same exclusive extent as the begin helper. The collection

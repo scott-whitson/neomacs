@@ -60,7 +60,7 @@ use neovm_value::gc_trace::GcTrace;
 use neovm_value::intern::{SymId, WellKnown, intern};
 use neovm_value::symbol::{HostMirrorMask, SetInternalAlist};
 use neovm_value::value::{RuntimeBindingValue, Value, ValueKind, eq_value};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 #[cfg(any(test, feature = "test-support"))]
 thread_local! {
@@ -7074,6 +7074,11 @@ pub struct BufferStorage {
     /// it makes `BUFFER_LIVE_P` false while keeping slots like
     /// `last_name` and `filename` queryable.
     dead_buffers: FxHashMap<BufferId, Buffer>,
+    /// Killed buffers armed as ephemerons for an automatic collection that
+    /// may span several safe points. Their records stay in `dead_buffers`
+    /// (still queryable) but the root walks skip them: the heap marks their
+    /// values only if it reaches the buffer object.
+    armed_killed_buffers: FxHashSet<BufferId>,
     buffer_order: Vec<BufferId>,
     next_id: u64,
     labeled_restrictions: FxHashMap<BufferId, Vec<LabeledRestriction>>,
@@ -7268,6 +7273,34 @@ impl fmt::Debug for BufferManager {
     }
 }
 
+impl BufferStorage {
+    /// Which killed buffers a collection must keep as ordinary roots rather
+    /// than arm as ephemerons.
+    ///
+    /// - One an active buffer-list cursor can still step onto: the cursor
+    ///   holds its id, not its object, where GNU's walk holds the removed
+    ///   cons and so the buffer.
+    /// - One another killed record names as its base: GNU `mark_buffer`
+    ///   marks `base_buffer`, but a record holds only the base's id, so a
+    ///   reached indirect buffer could not reach its base's object. Such a
+    ///   base is decided in the first collection after its indirect buffers
+    ///   are gone.
+    fn killed_buffers_kept_as_roots(&self) -> impl Fn(BufferId) -> bool + use<> {
+        let links = self.buffer_order_observer.as_ref().and_then(Weak::upgrade);
+        let bases: FxHashSet<BufferId> = self
+            .dead_buffers
+            .values()
+            .filter_map(|buffer| buffer.base_buffer)
+            .collect();
+        move |id| {
+            bases.contains(&id)
+                || links
+                    .as_ref()
+                    .is_some_and(|links| links.borrow().retains(id))
+        }
+    }
+}
+
 impl fmt::Debug for BufferStorage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BufferStorage")
@@ -7388,6 +7421,7 @@ impl BufferStorage {
         Self {
             buffers: self.buffers.clone(),
             dead_buffers: self.dead_buffers.clone(),
+            armed_killed_buffers: FxHashSet::default(),
             buffer_order: self.buffer_order.clone(),
             buffer_order_observer: None,
             host_mirrors_owed: self.host_mirrors_owed,
@@ -7720,6 +7754,7 @@ impl BufferManager {
         let mut storage = BufferStorage {
             buffers: LiveBuffers::default(),
             dead_buffers: FxHashMap::default(),
+            armed_killed_buffers: FxHashSet::default(),
             buffer_order: Vec::new(),
             buffer_order_observer: None,
             host_mirrors_owed: HostMirrorMask::EMPTY,
@@ -8487,18 +8522,11 @@ impl BufferManager {
         &mut self,
     ) -> (Vec<(BufferId, Vec<Value>)>, Vec<(BufferId, Buffer)>) {
         let storage = self.storage_mut();
-        let links = storage
-            .buffer_order_observer
-            .as_ref()
-            .and_then(Weak::upgrade);
+        let stays_root = storage.killed_buffers_kept_as_roots();
         let (cursor_held, killed): (Vec<(BufferId, Buffer)>, Vec<(BufferId, Buffer)>) =
             mem::take(&mut storage.dead_buffers)
                 .into_iter()
-                .partition(|(id, _)| {
-                    links
-                        .as_ref()
-                        .is_some_and(|links| links.borrow().retains(*id))
-                });
+                .partition(|(id, _)| stays_root(*id));
         storage.dead_buffers.extend(cursor_held);
         let ephemerons = killed
             .iter()
@@ -8524,6 +8552,45 @@ impl BufferManager {
         for id in reclaimed {
             dead_buffers.remove(id);
         }
+    }
+
+    /// Arm killed buffers as ephemerons for an automatic major collection.
+    ///
+    /// The explicit path can take records out for the length of one
+    /// synchronous call; an automatic cycle spans safe points where Lisp
+    /// still queries killed buffers, so the records stay in place and the
+    /// root walks skip them until [`Self::settle_armed_killed_buffers`].
+    /// Cursor-held buffers and killed bases stay roots, as in
+    /// [`Self::take_killed_buffers_for_gc`].
+    #[doc(hidden)]
+    pub fn arm_killed_buffers_for_gc(&mut self) -> Vec<(BufferId, Vec<Value>)> {
+        let storage = self.storage_mut();
+        let stays_root = storage.killed_buffers_kept_as_roots();
+        let mut ephemerons = Vec::new();
+        for (id, buffer) in &storage.dead_buffers {
+            if stays_root(*id) {
+                continue;
+            }
+            let mut values = Vec::new();
+            buffer.trace_killed_roots_with(&mut |value| values.push(value));
+            ephemerons.push((*id, values));
+        }
+        storage
+            .armed_killed_buffers
+            .extend(ephemerons.iter().map(|(id, _)| *id));
+        ephemerons
+    }
+
+    /// Finish an automatic cycle's arm: drop the records whose buffer object
+    /// the collection freed and make the rest ordinary roots again. An
+    /// abandoned cycle passes no reclaimed ids, which only disarms.
+    #[doc(hidden)]
+    pub fn settle_armed_killed_buffers(&mut self, reclaimed: &[BufferId]) {
+        let storage = self.storage_mut();
+        for id in reclaimed {
+            storage.dead_buffers.remove(id);
+        }
+        storage.armed_killed_buffers.clear();
     }
 
     /// Return the last known name for a dead buffer id, if available.
@@ -10189,6 +10256,7 @@ impl BufferManager {
             next_id,
             labeled_restrictions: FxHashMap::default(),
             dead_buffers: FxHashMap::default(),
+            armed_killed_buffers: FxHashSet::default(),
             default_text_backend_kind,
             buffer_defaults,
             saved_point_before_command,
@@ -10289,8 +10357,10 @@ impl GcTrace for BufferManager {
                 }
             }
         }
-        for buffer in self.dead_buffers.values() {
-            buffer.trace_killed_roots_with(visit);
+        for (id, buffer) in &self.dead_buffers {
+            if !self.armed_killed_buffers.contains(id) {
+                buffer.trace_killed_roots_with(visit);
+            }
         }
         // Phase 10D: `buffer_defaults` holds the global default
         // values for every per-buffer slot. Mirrors GNU's
